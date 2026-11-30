@@ -42,7 +42,7 @@ GCC 13.3.0, measured clock 3.58-3.79 GHz.
 | read-modify-write | per lane | 20.20 | 64.64 |
 | read-modify-write | AoS | 13.94 | 14.11 |
 
-### 64-bit-index forms, 8 lanes (Granite Rapids only)
+### 64-bit-index forms, 8 lanes (Granite Rapids)
 
 `vgatherqps` / `vscatterqps` with ymm data and zmm qword indices, as emitted by ICX for
 the MD-Bench half-neighbor-list kernel. Built from a patched copy of
@@ -80,7 +80,25 @@ GCC 14.2.0, measured clock 3.76 GHz.
 | read-modify-write | per lane | 27.93 | 35.38 |
 | read-modify-write | AoS | 27.93 | 31.36 |
 
-The 8-lane 64-bit forms were not measured on Zen 5c.
+### 8-lane forms with 64-bit indices or 64-bit elements (Zen 5c, Helma node `h32-08`)
+
+The forms ICX emits in the MD-Bench half-neighbor-list kernels on Zen 5c, best of three.
+`vgatherqps`/`vscatterqps` from `patch_qps.py` (two instructions per iteration, values per
+instruction); `vpgatherdq`/`vpscatterdq` and `vpgatherqq`/`vpscatterqq` from a DP copy patched
+with `~/modeling_raw/gb_v2/patch_q8.py dq|qq` (one instruction per iteration; 8-byte elements,
+so "1 line" holds all 8 lanes and `-s 16` puts each lane in its own line).
+
+| Instruction | Pattern | L1 | L2 (~480 kB) |
+|---|---|---|---|
+| `vgatherqps` | 1 line | 9.27 | 10.62 |
+| `vgatherqps` | per lane | 9.22 | 11.61 |
+| `vgatherqps` | AoS | 7.43 | 8.90 |
+| `vscatterqps` | 1 line / per lane / AoS | 9.00 / 9.00 / 9.01 | 9.01 / 14.78 / 9.01 |
+| `vpgatherdq` | 1 line / per lane / AoS | 7.33 / 7.33 / 7.11 | 9.70 / 9.41 / 8.10 |
+| `vpscatterdq` | 1 line / per lane / AoS | 9.01 / 9.01 / 9.01 | 9.01 / 9.16 / 9.01 |
+| `vpgatherqq` | 1 line / per lane / AoS | 8.46 / 8.56 / 8.21 | 11.07 / 10.63 / 9.19 |
+| `vpscatterqq` | 1 line / per lane / AoS | 9.02 / 9.02 / 9.02 | 9.01 / 9.18 / 9.01 |
+| read-modify-write (qps / dq / qq), per lane | | 15.56 / 14.82 / 15.72 | 20.27 / 16.88 / 18.31 |
 
 ## NVIDIA Grace (Neoverse V2, `gracesup1`), SVE, 128-bit vectors (4 lanes)
 
@@ -110,6 +128,8 @@ scatter) covers both floating-point and integer data.
   gather and a scatter on Zen 5c.
 - On Granite Rapids, an 8-lane `vgatherqps` costs about 60% of a 16-lane `vgatherdps`, so
   per element the 16-lane form is cheaper.
+- On Zen 5c, the 8-lane forms cost 7.1-9.3 (gather) and 9.0 (scatter) cycles, about 55-70%
+  of the 16-lane `vgatherdps` and `vscatterdps`; again the 16-lane form is cheaper per element.
 
 ## How to reproduce
 
@@ -136,6 +156,6 @@ The measured cycle columns need `perf_event_paranoid <= 2`.
 Scripts and raw output (outside this repository):
 
 - `~/modeling_raw/gb_v2/run_gb_v2.sh` (all patterns and operations), `run_gb_v2_qps.sh`
-  (64-bit-index forms), batch files `run_gb_v2_<host>.sbatch`
+  (64-bit-index forms, Granite Rapids), `run_gb_v2_q8.sh` (all 8-lane forms, Zen 5c; `patch_q8.py`), batch files `run_gb_v2_<host>.sbatch`
 - raw output `~/modeling_raw/gb_v2/<host>/`, summary
   `python3 ~/modeling_raw/gb_v2/summarize_gb_v2.py ~/modeling_raw/gb_v2/<host>`
