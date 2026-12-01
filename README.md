@@ -102,6 +102,43 @@ hardware's native vector width per iteration, so additional software
 unrolling was judged not worth the added unverifiable risk in this
 environment (see below).
 
+## Extended experiments (`KERNEL=intrinsic`, AVX-512 and SVE)
+
+`src/gather_ext.cc` adds five runtime options to `main.c`. Each replaces the
+default N/mask sweep by a single CSV row measured on an L1-resident data array
+(`--elems`, default 2048 elements) with full-width gathers, 16 gathers per loop
+iteration, and the minimum over 7 trials of unhalted core cycles. Without these
+options the binary behaves exactly as before. `-s` sets the lane distance in
+elements (16 SP / 8 DP: one cache line per lane; 1: contiguous lanes).
+
+```
+make KERNEL=intrinsic DATA_TYPE=SP        # ISA=avx512 (x86) or ISA=sve (AArch64)
+./gather-bench-GCC-avx512-intrinsic -s 16 --fma 8
+```
+
+- `--fma N` (N in 0 1 2 3 4 6 8 12 16 24 32): N FMAs per gather. Columns:
+  `G` (index load + gather + add, alone), `F` (the N FMAs alone), `GF_ind`
+  (FMAs on separate accumulators), `GF_dep` (FMAs `acc_k = fma(gathered, c,
+  acc_k)`), all in cycles per gather, and the hidden fractions
+  `(G + F - GF) / min(G, F)`. The FMAs rotate over 12 (x86) / 24 (SVE)
+  accumulators so the FMA stream is throughput-bound.
+- `--loads N`: N independent vector loads per gather into a dead register
+  (inline asm), with `G`, `L`, `GL` and the hidden fraction.
+- `--order a|b|c [--dist d]`: gather + add + scatter (`RMW`) on the same
+  indices, reported with gather-alone `G`, scatter-alone `S`, `G+S` and
+  `RMW/(G+S)`. `a`: gather from A, scatter to a separate array B. `b`: same
+  array, all gathers of a pass use disjoint elements. `c`: same array, the
+  gather of slot i reads the elements scattered by slot i-d.
+- `--distinct K [--shuffle]`: each gather reads K distinct elements of one
+  cache line (lane l reads element l % K; `--shuffle` randomizes the lane
+  assignment). K = 1 is a single address, K = VL all lanes distinct in one line.
+- `--chain`: gather latency; the gathered data are the next gather's indices
+  (integer gather and FP gather with the result reinterpreted as indices).
+
+`run_ext_sweep.sh <gnr|grace>` builds SP and DP binaries on the compute node,
+writes an instruction-count check of the generated kernels (`asm_check_*.txt`)
+and runs the sweep (output under `$WORK/modeling_v2/<arch>/gatherbench_ext/`).
+
 ## GPU (CUDA/HIP) variant
 
 `src/cuda/main.cu` ports the same idea to GPUs: a permutation index array

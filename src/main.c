@@ -36,6 +36,8 @@
 #include <timing.h>
 #include <allocate.h>
 #include <cycles.h>
+#include <gather_ext.h>
+#include <string.h>
 
 #if !defined(ISA_avx2) && !defined (ISA_avx512) && !defined(ISA_sve)
 #error "Invalid ISA macro, possible values are: avx2, avx512 and sve"
@@ -121,6 +123,19 @@ static void usage(const char* prog) {
     printf("\t-u, --unique=NUMBER    number of distinct indices per %d-wide lane group\n", _VL_);
     printf("\t                       (1..%d, default %d = fully distinct/no duplicates).\n", _VL_, _VL_);
     printf("\t-h, --help             display this help message.\n");
+    printf("\nExtended experiments (KERNEL=intrinsic, ISA=avx512/sve; see src/gather_ext.cc).\n");
+    printf("Each replaces the default N/mask sweep by one table row on an L1-resident array:\n");
+    printf("\t    --elems=NUMBER     data array size in elements (default 2048).\n");
+    printf("\t    --fma=N            N FMAs per gather, independent and dependent, with the\n");
+    printf("\t                       gather-alone and FMA-alone references and hidden fractions.\n");
+    printf("\t    --loads=N          N independent vector loads per gather (same columns).\n");
+    printf("\t    --order=a|b|c      gather + add + scatter: a = scatter to a second array,\n");
+    printf("\t                       b = same array, disjoint indices, c = same array, the\n");
+    printf("\t                       gather of slot i reads the elements scattered by slot i-d.\n");
+    printf("\t    --dist=d           iteration distance d for --order=c.\n");
+    printf("\t    --distinct=K       K distinct addresses within one cache line per gather.\n");
+    printf("\t    --shuffle          random lane-to-address assignment for --distinct.\n");
+    printf("\t    --chain            gather latency chain (gathered data = next indices).\n");
 }
 
 int main (int argc, char** argv) {
@@ -133,12 +148,22 @@ int main (int argc, char** argv) {
     int unique = _VL_;
     int have_stride = 0, have_freq = 0;
     int opt;
+    ext_opts_t ext = { 0, 2048, -1, -1, 0, 0, 0, 0, 0 };
+    int have_ext = 0;
     struct option long_opts[] = {
         {"stride", required_argument, NULL, 's'},
         {"freq",   required_argument, NULL, 'f'},
         {"line",   required_argument, NULL, 'l'},
         {"unique", required_argument, NULL, 'u'},
         {"help",   no_argument,       NULL, 'h'},
+        {"elems",    required_argument, NULL, 1000},
+        {"fma",      required_argument, NULL, 1001},
+        {"loads",    required_argument, NULL, 1002},
+        {"order",    required_argument, NULL, 1003},
+        {"dist",     required_argument, NULL, 1004},
+        {"distinct", required_argument, NULL, 1005},
+        {"shuffle",  no_argument,       NULL, 1006},
+        {"chain",    no_argument,       NULL, 1007},
         {NULL, 0, NULL, 0}
     };
 
@@ -149,6 +174,19 @@ int main (int argc, char** argv) {
             case 'l': cl_size = atoi(optarg); break;
             case 'u': unique = atoi(optarg); break;
             case 'h': usage(argv[0]); return EXIT_SUCCESS;
+            case 1000: ext.elems = atoi(optarg); break;
+            case 1001: ext.fma = atoi(optarg); have_ext++; break;
+            case 1002: ext.loads = atoi(optarg); have_ext++; break;
+            case 1003: ext.order = optarg[0]; have_ext++;
+                       if (strlen(optarg) != 1 || (ext.order != 'a' && ext.order != 'b' && ext.order != 'c')) {
+                           fprintf(stderr, "Error: --order must be a, b or c\n");
+                           return EXIT_FAILURE;
+                       }
+                       break;
+            case 1004: ext.dist = atoi(optarg); break;
+            case 1005: ext.distinct = atoi(optarg); have_ext++; break;
+            case 1006: ext.shuffle = 1; break;
+            case 1007: ext.chain = 1; have_ext++; break;
             default: usage(argv[0]); return EXIT_FAILURE;
         }
     }
@@ -157,6 +195,19 @@ int main (int argc, char** argv) {
         fprintf(stderr, "Error: --stride is required\n\n");
         usage(argv[0]);
         return EXIT_FAILURE;
+    }
+    if (have_ext) {
+        if (have_ext > 1) {
+            fprintf(stderr, "Error: use only one of --fma, --loads, --order, --distinct, --chain\n");
+            return EXIT_FAILURE;
+        }
+#ifdef KERNEL_INTRINSIC
+        ext.stride = stride;
+        return gather_ext_run(&ext);
+#else
+        fprintf(stderr, "Error: the extended experiments need KERNEL=intrinsic\n");
+        return EXIT_FAILURE;
+#endif
     }
     if (have_freq && !(freq > 0.0)) {
         fprintf(stderr, "Error: --freq must be a positive number of GHz\n");
