@@ -93,6 +93,168 @@ __global__ void gatherKernel(const T *__restrict__ a,
   }
 }
 
+
+// ---------------------------------------------------------------------------
+// Point-measurement kernels (--mode gather|atomic|stream, --dims 4)
+// The index of access j is computed in registers, so no index array is read:
+//   gather: id = (j * stride) & mask, one float4 (16 B) __ldg per index, as the
+//           MD-Bench j-position loads (ldg_md_float4)
+//   atomic: id = (j / collide) & mask, atomicAdd of 1.0f; `collide` consecutive
+//           lanes share an address
+//   stream: float4 copy a -> out (bandwidth)
+// ---------------------------------------------------------------------------
+
+__global__ void gather4Kernel(const float4 *__restrict__ a,
+                              float4 *__restrict__ out, unsigned mask,
+                              unsigned stride, long M) {
+  long tid = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  long step = (long)blockDim.x * gridDim.x;
+  float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll 4
+  for (long j = tid; j < M; j += step) {
+    unsigned id = ((unsigned)j * stride) & mask;
+    float4 v = __ldg(&a[id]);
+    s.x += v.x; s.y += v.y; s.z += v.z; s.w += v.w;
+  }
+  if (s.x == -1.0f) out[tid] = s; // sentinel never true, keeps the loads alive
+}
+
+__global__ void atomicKernel(float *__restrict__ f, unsigned mask,
+                             unsigned collide, long M) {
+  long tid = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  long step = (long)blockDim.x * gridDim.x;
+  for (long j = tid; j < M; j += step) {
+    unsigned id = (unsigned)(j / collide) & mask;
+    atomicAdd(&f[id], 1.0f);
+  }
+}
+
+__global__ void streamKernel(const float4 *__restrict__ a,
+                             float4 *__restrict__ out, long N) {
+  long tid = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  long step = (long)blockDim.x * gridDim.x;
+  for (long i = tid; i < N; i += step)
+    out[i] = a[i];
+}
+
+
+// ---------------------------------------------------------------------------
+// Latency kernels (--mode latency|clock), one warp/wave (grid 1, block = warp)
+//   chase: dependent loads, id = a[id] over a random single cycle of 128-byte
+//          slots; 4-byte (unsigned) or 16-byte (uint4, next index in .x, all
+//          other components summed off the chain) loads; lane l starts at starts[l] (pattern
+//          `same`: all lanes on one address; `lanes`: one slot per lane)
+//   smem:  (HIP only) the same chain with a wave-uniform index through the
+//          constant address space, i.e. dependent s_load_dword
+//   fma:   dependent v_fma_f32 / fma.rn.f32 chain
+//   clock: full-occupancy kernel of independent FMA chains (VALU/FMA-pipe
+//          bound); the clock follows from the FMA issue rate
+// Timing inside the kernel: clock64() (cycles) and the wall clock
+// (%globaltimer ns on CUDA, wall_clock64() on HIP)
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ unsigned long long wallTicks() {
+#if defined(__HIP_PLATFORM_AMD__)
+  return (unsigned long long)wall_clock64();
+#else
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+#endif
+}
+
+__device__ __forceinline__ float fmaDep(float x, float a, float b) {
+#if defined(__HIP_PLATFORM_AMD__)
+  asm volatile("v_fma_f32 %0, %0, %1, %2" : "+v"(x) : "v"(a), "v"(b));
+#else
+  asm volatile("fma.rn.f32 %0, %0, %1, %2;" : "+f"(x) : "f"(a), "f"(b));
+#endif
+  return x;
+}
+
+template <bool WIDE>
+__global__ void chaseKernel(const unsigned *__restrict__ a,
+                            const unsigned *__restrict__ starts, int steps,
+                            unsigned long long *__restrict__ t,
+                            unsigned *__restrict__ sink) {
+  unsigned id = starts[threadIdx.x];
+  unsigned long long c0 = clock64(), w0 = wallTicks();
+  if (WIDE) {
+    const uint4 *a4 = (const uint4 *)a;
+    unsigned side = 0; // y, z, w off the chain: the load stays 16 bytes
+    for (int s = 0; s < steps; s++) {
+      uint4 v = __ldg(&a4[id]);
+      id = v.x;
+      side += v.y ^ v.z ^ v.w;
+    }
+    id += side; // side is zero
+  } else {
+    for (int s = 0; s < steps; s++) id = __ldg(&a[id]);
+  }
+  unsigned long long c1 = clock64(), w1 = wallTicks();
+  if (threadIdx.x == 0) { t[0] = c1 - c0; t[1] = w1 - w0; }
+  if (id == 0xffffffffu) sink[threadIdx.x] = id;
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+// constant address space: wave-uniform loads become s_load (build with
+// -DNO_CONSTANT_AS for a plain pointer; the uniform index still allows s_load)
+#ifndef NO_CONSTANT_AS
+typedef const __attribute__((address_space(4))) unsigned constU32;
+#else
+typedef const unsigned constU32;
+#endif
+__global__ void smemChaseKernel(const unsigned *__restrict__ a,
+                                const unsigned *__restrict__ starts, int steps,
+                                unsigned long long *__restrict__ t,
+                                unsigned *__restrict__ sink) {
+  constU32 *c = (constU32 *)a;
+  unsigned id = __builtin_amdgcn_readfirstlane(starts[0]);
+  unsigned long long c0 = clock64(), w0 = wallTicks();
+  for (int s = 0; s < steps; s++) id = __builtin_amdgcn_readfirstlane(c[id]);
+  unsigned long long c1 = clock64(), w1 = wallTicks();
+  if (threadIdx.x == 0) { t[0] = c1 - c0; t[1] = w1 - w0; }
+  if (id == 0xffffffffu) sink[threadIdx.x] = id;
+}
+#endif
+
+__global__ void fmaChainKernel(float a, float b, int steps,
+                               unsigned long long *__restrict__ t,
+                               float *__restrict__ sink) {
+  float x = (float)threadIdx.x;
+  unsigned long long c0 = clock64(), w0 = wallTicks();
+  for (int s = 0; s < steps; s += 16) {
+#pragma unroll
+    for (int u = 0; u < 16; u++) x = fmaDep(x, a, b);
+  }
+  unsigned long long c1 = clock64(), w1 = wallTicks();
+  if (threadIdx.x == 0) { t[0] = c1 - c0; t[1] = w1 - w0; }
+  if (x == -1.0f) sink[threadIdx.x] = x;
+}
+
+// 8 independent chains per thread, `steps` FMAs per chain; thread 0 of every
+// block records clock64 and wall-clock deltas.
+__global__ void fmaLoadKernel(float a, float b, int steps,
+                              unsigned long long *__restrict__ t,
+                              float *__restrict__ sink) {
+  float x0 = threadIdx.x, x1 = x0 + 1, x2 = x0 + 2, x3 = x0 + 3, x4 = x0 + 4,
+        x5 = x0 + 5, x6 = x0 + 6, x7 = x0 + 7;
+  unsigned long long c0 = clock64(), w0 = wallTicks();
+  for (int s = 0; s < steps; s++) {
+    x0 = fmaDep(x0, a, b); x1 = fmaDep(x1, a, b);
+    x2 = fmaDep(x2, a, b); x3 = fmaDep(x3, a, b);
+    x4 = fmaDep(x4, a, b); x5 = fmaDep(x5, a, b);
+    x6 = fmaDep(x6, a, b); x7 = fmaDep(x7, a, b);
+  }
+  unsigned long long c1 = clock64(), w1 = wallTicks();
+  if (threadIdx.x == 0) {
+    t[2 * blockIdx.x] = c1 - c0;
+    t[2 * blockIdx.x + 1] = w1 - w0;
+  }
+  float s = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+  if (s == -1.0f) sink[threadIdx.x] = s;
+}
+
 // ---------------------------------------------------------------------------
 // Host side
 // ---------------------------------------------------------------------------
@@ -108,6 +270,11 @@ struct Config {
   long minElems = 1024;
   long maxElems = 64L * 1024 * 1024;
   int clSize = 128; // bytes, informational only
+  string mode = "sweep"; // sweep|gather|atomic|stream
+  string level = "l2";   // l1|l2|dram (point modes)
+  int collide = 1;        // atomic: lanes sharing an address
+  string latKind = "chase4"; // latency: chase4|chase16|smem|fma|clock
+  bool lanes = false;        // latency chase: one slot per lane
 };
 
 static int smCount = 0;
@@ -271,6 +438,235 @@ static void runSweep(const Config &cfg, double freqHz, const string &dtypeName,
   cout << "\n";
 }
 
+
+// Working-set size per level in bytes (of the array that is read/updated).
+static long levelBytes(const string &level) {
+  if (level == "l1") return 16L << 10;
+  if (level == "l2") return 8L << 20;
+  if (level == "dram") return 1L << 30;
+  fprintf(stderr, "Error: --level must be l1|l2|dram\n");
+  exit(EXIT_FAILURE);
+}
+
+template <typename K>
+static int fullOccupancyGrid(K kernel, int blockSize) {
+  int perSm = 0;
+  GPU_ERROR(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&perSm, kernel,
+                                                          blockSize, 0));
+  return smCount * MAX(1, perSm);
+}
+
+template <typename F>
+static double timeLaunches(F launch) {
+  cudaEvent_t start, stop;
+  GPU_ERROR(cudaEventCreate(&start));
+  GPU_ERROR(cudaEventCreate(&stop));
+  launch();
+  GPU_ERROR(cudaDeviceSynchronize());
+  GPU_ERROR(cudaEventRecord(start));
+  for (int r = 0; r < 3; r++) launch();
+  GPU_ERROR(cudaEventRecord(stop));
+  GPU_ERROR(cudaEventSynchronize(stop));
+  float ms = 0;
+  GPU_ERROR(cudaEventElapsedTime(&ms, start, stop));
+  int rep = (int)MAX(1, MIN(10000, 0.1 / MAX(1e-9, ms / 1000.0 / 3)));
+  GPU_ERROR(cudaEventRecord(start));
+  for (int r = 0; r < rep; r++) launch();
+  GPU_ERROR(cudaEventRecord(stop));
+  GPU_ERROR(cudaEventSynchronize(stop));
+  GPU_ERROR(cudaEventElapsedTime(&ms, start, stop));
+  cudaEventDestroy(start);
+  cudaEventDestroy(stop);
+  return (double)ms / 1000.0 / rep;
+}
+
+// One CSV line: RESULT,mode,pattern,level,N,time_s,GBps,Greq_per_s
+// GBps counts the bytes of the data array requests (stream: read + write).
+static void runPoint(const Config &cfg) {
+  const long M = 1L << 26; // accesses per launch for gather/atomic
+  long ws = levelBytes(cfg.level);
+  const int bs = cfg.blockSize;
+  string pattern;
+  double time = 0, bytes = 0, reqs = 0;
+  long N = 0;
+
+  if (cfg.mode == "gather") {
+    N = ws / 16;
+    if (cfg.stride == 1) pattern = "line";
+    else if (cfg.stride == 9) pattern = "lane";
+    else pattern = "stride" + to_string(cfg.stride);
+    float4 *dA, *dOut;
+    GPU_ERROR(cudaMalloc(&dA, ws));
+    GPU_ERROR(cudaMalloc(&dOut, (size_t)1 << 24));
+    GPU_ERROR(cudaMemset(dA, 0, ws));
+    int grid = fullOccupancyGrid(gather4Kernel, bs);
+    time = timeLaunches([&] {
+      gather4Kernel<<<grid, bs>>>(dA, dOut, (unsigned)(N - 1),
+                                  (unsigned)cfg.stride, M);
+    });
+    reqs = (double)M;
+    bytes = reqs * 16;
+    cudaFree(dA);
+    cudaFree(dOut);
+  } else if (cfg.mode == "atomic") {
+    N = ws / 4;
+    pattern = cfg.collide == 1 ? "distinct" : "collide" + to_string(cfg.collide);
+    float *dF;
+    GPU_ERROR(cudaMalloc(&dF, ws));
+    GPU_ERROR(cudaMemset(dF, 0, ws));
+    int grid = fullOccupancyGrid(atomicKernel, bs);
+    time = timeLaunches([&] {
+      atomicKernel<<<grid, bs>>>(dF, (unsigned)(N - 1), (unsigned)cfg.collide,
+                                 M);
+    });
+    reqs = (double)M;
+    bytes = reqs * 4;
+    cudaFree(dF);
+  } else if (cfg.mode == "stream") {
+    // ws bytes per array (l1/l2: ws total split in two arrays)
+    long per = cfg.level == "dram" ? ws : ws / 2;
+    N = per / 16;
+    pattern = "copy";
+    float4 *dA, *dOut;
+    GPU_ERROR(cudaMalloc(&dA, per));
+    GPU_ERROR(cudaMalloc(&dOut, per));
+    GPU_ERROR(cudaMemset(dA, 0, per));
+    GPU_ERROR(cudaMemset(dOut, 0, per));
+    int grid = fullOccupancyGrid(streamKernel, bs);
+    time = timeLaunches([&] { streamKernel<<<grid, bs>>>(dA, dOut, N); });
+    reqs = (double)N * 2;
+    bytes = reqs * 16;
+    cudaFree(dA);
+    cudaFree(dOut);
+  } else {
+    fprintf(stderr, "Error: --mode must be sweep|gather|atomic|stream\n");
+    exit(EXIT_FAILURE);
+  }
+  GPU_ERROR(cudaGetLastError());
+  cout << "RESULT," << cfg.mode << "," << pattern << "," << cfg.level << ","
+       << N << "," << setprecision(9) << time << "," << setprecision(6)
+       << bytes / time / 1e9 << "," << reqs / time / 1e9 << "\n";
+}
+
+
+// Working set per level of the latency chase (one 128-byte slot per node).
+static long latencyBytes(const string &level) {
+  if (level == "l1") return 8L << 10;
+  if (level == "l2") return 2L << 20;
+  if (level == "llc") return 64L << 20;
+  if (level == "dram") return 1L << 30;
+  fprintf(stderr, "Error: latency --level must be l1|l2|llc|dram\n");
+  exit(EXIT_FAILURE);
+}
+
+static double wallTickNs(int deviceId) {
+#if defined(__HIP_PLATFORM_AMD__)
+  int khz = 0;
+  GPU_ERROR(hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate,
+                                  deviceId));
+  return 1e6 / khz;
+#else
+  (void)deviceId;
+  return 1.0;
+#endif
+}
+
+// LATENCY,<kind>,<pattern>,<level>,<ws_bytes>,<steps>,<ns_per_step>,<clk64_per_step>
+// CLOCK,fma_rate,<GHz from the FMA issue rate>,<GHz clock64/wall>,<time_s>,<blocks>
+static void runLatency(const Config &cfg, int deviceId, int warp) {
+  const double tickNs = wallTickNs(deviceId);
+  unsigned long long *dT;
+  GPU_ERROR(cudaMalloc(&dT, sizeof(unsigned long long) * 2 * 65536));
+  unsigned *dSink;
+  GPU_ERROR(cudaMalloc(&dSink, 4096 * sizeof(unsigned)));
+  unsigned long long hT[2];
+
+  if (cfg.latKind == "fma") {
+    const int steps = 1 << 20;
+    fmaChainKernel<<<1, warp>>>(1.0f, 0.0f, steps, dT, (float *)dSink);
+    fmaChainKernel<<<1, warp>>>(1.0f, 0.0f, steps, dT, (float *)dSink);
+    GPU_ERROR(cudaDeviceSynchronize());
+    GPU_ERROR(cudaMemcpy(hT, dT, sizeof(hT), cudaMemcpyDeviceToHost));
+    cout << "LATENCY,fma,same,reg,0," << steps << "," << setprecision(6)
+         << hT[1] * tickNs / steps << "," << (double)hT[0] / steps << "\n";
+  } else if (cfg.latKind == "clock") {
+    const int bs = 256, steps = 1 << 16;
+    int grid = fullOccupancyGrid(fmaLoadKernel, bs);
+    fmaLoadKernel<<<grid, bs>>>(1.0f, 0.0f, steps, dT, (float *)dSink);
+    GPU_ERROR(cudaDeviceSynchronize());
+    double time = timeLaunches([&] {
+      fmaLoadKernel<<<grid, bs>>>(1.0f, 0.0f, steps, dT, (float *)dSink);
+    });
+    vector<unsigned long long> h(2 * grid);
+    GPU_ERROR(cudaMemcpy(h.data(), dT, sizeof(unsigned long long) * 2 * grid,
+                         cudaMemcpyDeviceToHost));
+    double cyc = 0, ns = 0;
+    for (int b = 0; b < grid; b++) { cyc += h[2 * b]; ns += h[2 * b + 1] * tickNs; }
+    // warp/wave FMA instructions over (SMs x FMA warp-instructions per clock and SM)
+    // GH200: 128 lanes/clk/SM = 4 warp-instr/clk; MI300X: 4 SIMDs x 1 wave64 instr / 4 clk
+    double wi = (double)grid * (bs / warp) * steps * 8;
+    double perClk = warp == 32 ? 4.0 : 1.0;
+    cout << "CLOCK,fma_rate," << setprecision(6) << wi / (perClk * smCount * time) / 1e9
+         << "," << cyc / ns << "," << setprecision(9) << time << "," << grid << "\n";
+  } else {
+    const long ws = latencyBytes(cfg.level);
+    const long slots = ws / 128;
+    const bool wide = cfg.latKind == "chase16";
+    const unsigned unit = wide ? 8 : 32; // elements per slot
+    vector<unsigned> order(slots);
+    for (long i = 0; i < slots; i++) order[i] = (unsigned)i;
+    srand(12345);
+    for (long i = slots - 1; i > 0; i--) {
+      long j = ((long)rand() * 32768 + rand()) % (i + 1);
+      swap(order[i], order[j]);
+    }
+    vector<unsigned> h((size_t)ws / 4, 0);
+    for (long k = 0; k < slots; k++) {
+      unsigned from = order[k], to = order[(k + 1) % slots];
+      h[(size_t)from * 32] = to * unit; // element index of the next slot
+    }
+    vector<unsigned> st(warp);
+    for (int l = 0; l < warp; l++)
+      st[l] = order[cfg.lanes ? (long)l * slots / warp : 0] * unit;
+    unsigned *dA, *dS;
+    GPU_ERROR(cudaMalloc(&dA, ws));
+    GPU_ERROR(cudaMalloc(&dS, warp * sizeof(unsigned)));
+    GPU_ERROR(cudaMemcpy(dA, h.data(), ws, cudaMemcpyHostToDevice));
+    GPU_ERROR(cudaMemcpy(dS, st.data(), warp * sizeof(unsigned),
+                         cudaMemcpyHostToDevice));
+    const int steps = 1 << 16;
+    // warm-up over the whole cycle (dram: none, the timed steps are cold)
+    int warm = cfg.level == "dram" ? 0 : (int)MAX(slots, (long)steps);
+    auto launch = [&](int n) {
+      if (cfg.latKind == "smem") {
+#if defined(__HIP_PLATFORM_AMD__)
+        smemChaseKernel<<<1, warp>>>(dA, dS, n, dT, dSink);
+#else
+        fprintf(stderr, "Error: --lat-kind smem is HIP only\n");
+        exit(EXIT_FAILURE);
+#endif
+      } else if (wide) {
+        chaseKernel<true><<<1, warp>>>(dA, dS, n, dT, dSink);
+      } else {
+        chaseKernel<false><<<1, warp>>>(dA, dS, n, dT, dSink);
+      }
+    };
+    if (warm) launch(warm);
+    launch(steps);
+    GPU_ERROR(cudaDeviceSynchronize());
+    GPU_ERROR(cudaMemcpy(hT, dT, sizeof(hT), cudaMemcpyDeviceToHost));
+    cout << "LATENCY," << cfg.latKind << "," << (cfg.lanes ? "lanes" : "same")
+         << "," << cfg.level << "," << ws << "," << steps << ","
+         << setprecision(6) << hT[1] * tickNs / steps << ","
+         << (double)hT[0] / steps << "\n";
+    cudaFree(dA);
+    cudaFree(dS);
+  }
+  GPU_ERROR(cudaGetLastError());
+  cudaFree(dT);
+  cudaFree(dSink);
+}
+
 static void usage(const char *prog) {
   printf("GPU (CUDA/HIP) variant of the gather-bench indexed-load "
          "microbenchmark.\n\n");
@@ -291,6 +687,15 @@ static void usage(const char *prog) {
          "1024).\n");
   printf("\t    --max-elems=NUMBER largest N in the sweep (default "
          "67108864).\n");
+  printf("\t    --mode=sweep|gather|atomic|stream  point measurement mode "
+         "(default sweep; gather/atomic/stream need --dims 4 and --level).\n");
+  printf("\t    --level=l1|l2|dram working set 16 KiB | 8 MiB | 1 GiB.\n");
+  printf("\t    --collide=K        atomic: K consecutive lanes share an "
+         "address.\n");
+  printf("\t    --mode=latency --lat-kind=chase4|chase16|smem|fma|clock "
+         "[--lanes] --level=l1|l2|llc|dram  one warp/wave: dependent loads "
+         "(8 KiB | 2 MiB | 64 MiB | 1 GiB), FMA chain, or the clock under "
+         "FMA load.\n");
   printf("\t-h, --help             display this help message.\n");
 }
 
@@ -308,6 +713,11 @@ int main(int argc, char **argv) {
       {"block", required_argument, nullptr, 'b'},
       {"min-elems", required_argument, nullptr, 2},
       {"max-elems", required_argument, nullptr, 3},
+      {"mode", required_argument, nullptr, 4},
+      {"level", required_argument, nullptr, 5},
+      {"collide", required_argument, nullptr, 6},
+      {"lat-kind", required_argument, nullptr, 7},
+      {"lanes", no_argument, nullptr, 8},
       {"help", no_argument, nullptr, 'h'},
       {nullptr, 0, nullptr, 0}};
 
@@ -343,6 +753,21 @@ int main(int argc, char **argv) {
     case 3:
       cfg.maxElems = atol(optarg);
       break;
+    case 4:
+      cfg.mode = optarg;
+      break;
+    case 5:
+      cfg.level = optarg;
+      break;
+    case 6:
+      cfg.collide = atoi(optarg);
+      break;
+    case 7:
+      cfg.latKind = optarg;
+      break;
+    case 8:
+      cfg.lanes = true;
+      break;
     case 'h':
     default:
       usage(argv[0]);
@@ -350,14 +775,22 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (cfg.mode == "atomic" || cfg.mode == "stream" || cfg.mode == "latency")
+    haveStride = true;
+  if (cfg.mode == "latency") cfg.dims = 4;
   if (!haveStride) {
     fprintf(stderr, "Error: --stride is required\n\n");
     usage(argv[0]);
     return EXIT_FAILURE;
   }
 
-  if (cfg.dims != 1 && cfg.dims != 3) {
-    fprintf(stderr, "Error: --dims must be 1 or 3\n");
+  if (cfg.dims != 1 && cfg.dims != 3 && cfg.dims != 4) {
+    fprintf(stderr, "Error: --dims must be 1, 3 or 4\n");
+    return EXIT_FAILURE;
+  }
+  if ((cfg.mode == "sweep") == (cfg.dims == 4)) {
+    fprintf(stderr, "Error: --dims 4 requires --mode gather|atomic|stream and "
+                    "vice versa\n");
     return EXIT_FAILURE;
   }
 
@@ -373,6 +806,15 @@ int main(int argc, char **argv) {
 
   cout << "Device," << prop.name << "\n";
   cout << "SM count," << smCount << "\n\n";
+  cout << "CLOCK_KHZ," << clockRateKHz << "\n";
+  if (cfg.mode == "latency") {
+    runLatency(cfg, deviceId, prop.warpSize);
+    return EXIT_SUCCESS;
+  }
+  if (cfg.mode != "sweep") {
+    runPoint(cfg);
+    return EXIT_SUCCESS;
+  }
 
   const string layoutName = cfg.aos ? "AoS" : "SoA";
 
